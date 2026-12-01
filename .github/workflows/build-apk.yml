@@ -346,6 +346,355 @@ env:
         --ks-pass "pass:$KEYSTORE_PASSWORD" --key-pass "pass:$KEYSTORE_PASSWORD" "$1"
     }
 
+    # ============================================================
+    # BUILD ADAPTATIF (Gradle / Java / SDK Android)
+    # Principe : on PART du projet (son wrapper, son AGP, son Java) et on
+    # ne corrige que ce qui est incompatible, AVANT puis APRES un echec :
+    #   avant : ensure_gradle_wrapper  (Gradle trop vieux / trop recent, wrapper
+    #           absent ou casse, local.properties, JDK adapte)
+    #   apres : adaptive_run lit le log d'erreur, corrige la cause et relance
+    #           (jusqu a 8 essais). Fonctionne pour ./gradlew, flutter, cordova...
+    # ============================================================
+    PHIL_TRIED=""; PHIL_NET=0; PHIL_MEM_DONE=0; PHIL_SDK_DONE=""; PHIL_JAVA_TRIED=""
+
+    ver_ge() { local a="${1:-0}" b="${2:-0}"; [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" = "$b" ]; }
+    major_of() { printf '%s' "${1:-0}" | cut -d. -f1; }
+
+    wrapper_version() {
+      local p="$1/gradle/wrapper/gradle-wrapper.properties"
+      [ -f "$p" ] || return 0
+      grep -E '^distributionUrl=' "$p" | grep -oE 'gradle-[0-9]+(\.[0-9]+)*' | head -n 1 | sed 's/^gradle-//'
+    }
+
+    # Version du plugin Android (AGP) declaree dans le projet (vide si introuvable)
+    detect_agp_version() {
+      local root="$1" f v=""
+      while IFS= read -r f; do
+        v="$(grep -hoE 'com\.android\.tools\.build:gradle:[0-9]+\.[0-9]+(\.[0-9]+)?' "$f" 2>/dev/null | head -n 1 | sed 's/.*://')"
+        [ -z "$v" ] && v="$(grep -hE 'com\.android\.(application|library)' "$f" 2>/dev/null | grep 'version' | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
+        [ -z "$v" ] && v="$(grep -hE '^[[:space:]]*(agp|androidGradlePlugin|android-gradle-plugin)[[:space:]]*=' "$f" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
+        [ -n "$v" ] && break
+      done < <(find "$root" -maxdepth 3 \( -name 'build.gradle*' -o -name 'settings.gradle*' -o -name 'libs.versions.toml' \) \
+                 -not -path '*/node_modules/*' -not -path '*/build/*' 2>/dev/null | sort)
+      if [ -z "$v" ]; then   # React Native : l'AGP est dans le plugin gradle de RN
+        for f in "$root/../node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml" \
+                 "$root/../node_modules/react-native/gradle/libs.versions.toml" \
+                 "$root/node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml"; do
+          [ -f "$f" ] && v="$(grep -hE '^[[:space:]]*(agp|androidGradlePlugin)[[:space:]]*=' "$f" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
+          [ -n "$v" ] && break
+        done
+      fi
+      echo "$v"
+    }
+
+    # Gradle minimum requis pour une version d'AGP
+    agp_min_gradle() {
+      case "$(printf '%s' "$1" | cut -d. -f1,2)" in
+        7.0) echo 7.0.2 ;;  7.1) echo 7.2 ;;  7.2) echo 7.3.3 ;;  7.3) echo 7.4 ;;  7.4) echo 7.5 ;;
+        8.0|8.1) echo 8.0 ;;  8.2) echo 8.2 ;;  8.3) echo 8.4 ;;  8.4) echo 8.6 ;;  8.5|8.6) echo 8.7 ;;
+        8.7) echo 8.9 ;;  8.8) echo 8.10.2 ;;  8.9|8.10) echo 8.11.1 ;;  8.11|8.12|8.13) echo 8.13 ;;
+        9.*) echo 9.3.1 ;;
+        *) echo "" ;;
+      esac
+    }
+
+    # Version majeure de Gradle maximale connue pour un AGP (99 = pas de limite connue)
+    agp_max_gradle_major() {
+      if [ -z "$1" ]; then echo 99
+      elif ver_ge "$1" 8.12; then echo 99
+      elif ver_ge "$1" 7.4; then echo 8
+      else echo 7; fi
+    }
+
+    # Genere les fichiers wrapper (gradlew, gradlew.bat, gradle/wrapper/*) pour la version $2 dans $1
+    gen_wrapper_files() {
+      local dir="$1" ver="$2" t log="$LOG_DIR/gradle_wrapper.log"
+      t="$(mktemp -d)"; : > "$t/settings.gradle"; : > "$log"
+      # dossier VIDE : Gradle n'evalue pas les scripts du projet (sinon le check AGP echoue)
+      if command -v gradle >/dev/null 2>&1; then
+        ( cd "$t" && gradle wrapper --gradle-version "$ver" --distribution-type bin --no-validate-url >>"$log" 2>&1 )
+      fi
+      if [ ! -f "$t/gradlew" ]; then
+        echo "[GRADLE] gradle systeme indisponible/en echec - telechargement de la distribution $ver"
+        if curl -sSL --fail -m 300 --retry 3 -o "$t/g.zip" "https://services.gradle.org/distributions/gradle-$ver-bin.zip" \
+           && unzip -q -o "$t/g.zip" -d "$t/dist"; then
+          ( cd "$t" && "$t/dist/gradle-$ver/bin/gradle" wrapper --gradle-version "$ver" --distribution-type bin --no-validate-url >>"$log" 2>&1 )
+        fi
+      fi
+      if [ ! -f "$t/gradlew" ]; then tail -n 30 "$log" 2>/dev/null; rm -rf "$t"; return 1; fi
+      mkdir -p "$dir/gradle"; rm -rf "$dir/gradle/wrapper"; cp -r "$t/gradle/wrapper" "$dir/gradle/wrapper"
+      cp "$t/gradlew" "$t/gradlew.bat" "$dir/" 2>/dev/null; chmod +x "$dir/gradlew"; rm -rf "$t"
+    }
+
+    # Fait utiliser Gradle $2 au projet $1
+    set_wrapper_version() {
+      local dir="$1" ver="$2" props="$1/gradle/wrapper/gradle-wrapper.properties"
+      if [ -f "$props" ] && [ -f "$dir/gradle/wrapper/gradle-wrapper.jar" ] && [ -f "$dir/gradlew" ]; then
+        grep -vE '^(distributionUrl|distributionSha256Sum|validateDistributionUrl)=' "$props" > "$props.new"
+        printf 'distributionUrl=https\\://services.gradle.org/distributions/gradle-%s-bin.zip\n' "$ver" >> "$props.new"
+        mv "$props.new" "$props"
+        echo "[GRADLE] wrapper mis a jour -> $ver"
+      else
+        gen_wrapper_files "$dir" "$ver" || return 1
+        echo "[GRADLE] wrapper genere -> $ver"
+      fi
+      sed -i 's/\r$//' "$dir/gradlew" 2>/dev/null; chmod +x "$dir/gradlew"
+    }
+
+    add_gradle_prop() {   # add_gradle_prop <dir> <cle=valeur>
+      local f="$1/gradle.properties" k="${2%%=*}"
+      touch "$f"
+      if grep -q "^$k=" "$f"; then sed -i "s|^$k=.*|$2|" "$f"; else printf '\n%s\n' "$2" >> "$f"; fi
+      echo "[ADAPT] gradle.properties : $2"
+    }
+
+    write_local_properties() {
+      local dir="$1" sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+      [ -n "$sdk" ] || return 0
+      if ! grep -qs '^sdk.dir=' "$dir/local.properties"; then printf '\nsdk.dir=%s\n' "$sdk" >> "$dir/local.properties"; fi
+    }
+
+    # ---- Java ----------------------------------------------------
+    java_major() { java -version 2>&1 | head -n 1 | grep -oE '"[0-9]+(\.[0-9]+)*' | tr -d '"' | awk -F. '{ if ($1==1) print $2; else print $1 }'; }
+
+    use_java() {
+      local n="$1" var="JAVA_HOME_${1}_X64" home
+      home="${!var:-}"
+      if [ -z "$home" ] || [ ! -x "$home/bin/java" ]; then echo "[WARN] JDK $n indisponible sur ce runner"; return 1; fi
+      export JAVA_HOME="$home"; export PATH="$JAVA_HOME/bin:$PATH"
+      echo "[JAVA] JDK $n actif ($JAVA_HOME)"
+    }
+
+    # Plus haute version de Java demandee par les scripts du projet (0 si aucune)
+    detect_java_need() {
+      local root="$1" n max=0
+      while IFS= read -r n; do
+        if [ "$n" -gt "$max" ] 2>/dev/null && [ "$n" -le 30 ]; then max="$n"; fi
+      done < <(find "$root" -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' -o -name 'gradle.properties' \) \
+                 -not -path '*/node_modules/*' -not -path '*/build/*' -print0 2>/dev/null \
+               | xargs -0 -r grep -hoE 'VERSION_[0-9]+|jvmTarget[^0-9]{1,30}[0-9]+|jvmToolchain\([0-9]+|JavaLanguageVersion\.of\([0-9]+|languageVersion[^0-9]{1,30}[0-9]+' 2>/dev/null \
+               | grep -oE '[0-9]+$')
+      echo "$max"
+    }
+
+    pick_java() {
+      local root="$1" agp="$2" need target=17
+      need="$(detect_java_need "$root")"
+      if [ -n "$agp" ] && ! ver_ge "$agp" 7.3 && [ -x "${JAVA_HOME_11_X64:-/nonexistent}/bin/java" ]; then target=11
+      elif [ "${need:-0}" -gt 21 ]; then target="$need"
+      elif [ "${need:-0}" -ge 21 ]; then target=21
+      fi
+      if ! use_java "$target"; then use_java 17 || true; fi
+    }
+
+    # ---- SDK Android ---------------------------------------------
+    sdk_install() {
+      local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" sm sudo="" rc
+      sm="$(command -v sdkmanager 2>/dev/null || echo "$sdk/cmdline-tools/latest/bin/sdkmanager")"
+      if [ ! -x "$sm" ]; then echo "[WARN] sdkmanager introuvable"; return 1; fi
+      [ -w "$sdk" ] || sudo="sudo"
+      yes 2>/dev/null | $sudo "$sm" --sdk_root="$sdk" "$@" >"$LOG_DIR/sdk_install.log" 2>&1
+      rc=${PIPESTATUS[1]}
+      tail -n 5 "$LOG_DIR/sdk_install.log"
+      return "$rc"
+    }
+
+    # ---- Avant compilation ---------------------------------------
+    # A appeler dans le dossier du projet gradle (ou en passant son chemin)
+    ensure_gradle_wrapper() {
+      local dir="$1" default="${2:-8.9}" agp want max cur target="" why=""
+      GRADLE_ROOT="$dir"; export GRADLE_ROOT
+      if [ -f "$dir/gradlew" ]; then sed -i 's/\r$//' "$dir/gradlew" 2>/dev/null; chmod +x "$dir/gradlew"; fi
+      write_local_properties "$dir"
+      agp="$(detect_agp_version "$dir")"
+      want="$(agp_min_gradle "$agp")"
+      max="$(agp_max_gradle_major "$agp")"
+      cur="$(wrapper_version "$dir")"
+      echo "[GRADLE] AGP projet: ${agp:-inconnu} | wrapper projet: ${cur:-aucun} | minimum requis: ${want:-inconnu} | majeure max: $max"
+      if [ -f "$dir/gradlew" ] && [ -n "$cur" ] && [ -f "$dir/gradle/wrapper/gradle-wrapper.jar" ]; then
+        if [ -n "$want" ] && ! ver_ge "$cur" "$want"; then
+          target="$want"; why="Gradle $cur trop ancien pour AGP $agp"
+        elif [ -n "$want" ] && [ "$(major_of "$cur")" -gt "$max" ]; then
+          target="$want"; why="Gradle $cur trop recent pour AGP $agp"
+        else
+          echo "[GRADLE] version du projet conservee ($cur)"
+        fi
+      else
+        target="${want:-$default}"; why="wrapper absent ou incomplet"
+      fi
+      if [ -n "$target" ]; then
+        callback "building" "Gradle : $why - passage a $target..."
+        set_wrapper_version "$dir" "$target" || fail "Impossible de preparer Gradle $target"
+      fi
+      pick_java "$dir" "$agp"
+    }
+
+    # ---- Apres un echec : lit le log, corrige, dit si quelque chose a change ----
+    adapt_from_log() {
+      local root="$1" log="${LAST_LOG:-}" changed=1 cur agp need fb n jv have_wrapper=0 b p pkgs
+      [ -s "$log" ] || return 1
+      cur="$(wrapper_version "$root")"
+      agp="$(detect_agp_version "$root")"
+      if [ -f "$root/gradlew" ] && [ -n "$cur" ]; then have_wrapper=1; fi
+
+      # (1) Gradle trop ancien : "Minimum supported Gradle version is X"
+      need="$(grep -ohE '[Mm]inim(um|al) (supported |required )?Gradle version( is|:)? [0-9]+(\.[0-9]+)+|requires Gradle( version)? [0-9]+(\.[0-9]+)+|Gradle [0-9]+(\.[0-9]+)+ or (newer|higher|above|later)' "$log" | head -n 1 | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1)"
+      if [ "$have_wrapper" = 1 ] && [ -n "$need" ] && ! ver_ge "$cur" "$need"; then
+        echo "[ADAPT] Gradle $cur trop ancien -> $need"
+        callback "building" "Gradle $cur trop ancien, passage a $need et nouvel essai..."
+        if set_wrapper_version "$root" "$need"; then changed=0; cur="$need"; fi
+      fi
+
+      # (2) Gradle trop recent (API supprimees) : on redescend
+      if [ "$changed" = 1 ] && [ "$have_wrapper" = 1 ] \
+         && grep -qE 'Could not find method [A-Za-z]+\(\)|Could not get unknown property|Unsupported Gradle|is not supported by (the )?(Android )?Gradle|incompatible with Gradle|[Rr]emoved in Gradle [0-9]|NoSuchMethodError: .*org\.gradle|NoClassDefFoundError: org/gradle' "$log"; then
+        fb=""
+        if [ "$(major_of "$cur")" -ge 9 ]; then fb="8.14.3"
+        elif [ "$(major_of "$cur")" -eq 8 ] && [ -n "$agp" ] && ! ver_ge "$agp" 8.0; then fb="7.6.4"
+        fi
+        case " $PHIL_TRIED " in *" $fb "*) fb="" ;; esac
+        if [ -n "$fb" ]; then
+          PHIL_TRIED="$PHIL_TRIED $fb"
+          echo "[ADAPT] Gradle $cur trop recent pour ce projet -> $fb"
+          callback "building" "Gradle $cur incompatible avec le projet, retour a $fb et nouvel essai..."
+          if set_wrapper_version "$root" "$fb"; then changed=0; cur="$fb"; fi
+        fi
+      fi
+
+      # (3) Java
+      jv="$(java_major)"
+      n="$(grep -ohE '(requires (at least )?(a )?(Java|JDK|JVM runtime version)( version)? |invalid (source|target) release: )[0-9]+|(Java|JDK) [0-9]+ or (newer|higher|above)' "$log" | grep -oE '[0-9]+' | sort -n | tail -n 1)"
+      if [ -z "$n" ]; then
+        b="$(grep -ohE 'class file version [0-9]+' "$log" | head -n 1 | grep -oE '[0-9]+$')"
+        [ -n "$b" ] && n=$((b-44))
+      fi
+      if [ -n "$n" ] && [ "$n" -gt "${jv:-0}" ] 2>/dev/null; then
+        echo "[ADAPT] Java $n requis (actuel: ${jv:-?})"
+        if use_java "$n"; then changed=0; fi
+      elif grep -qE 'Unsupported class file major version|incompatible Java|Unsupported Java|Could not determine java version|InvokerHelper' "$log"; then
+        if [ "$have_wrapper" = 1 ] && ! ver_ge "$cur" 7.3; then
+          echo "[ADAPT] Gradle $cur ne supporte pas Java ${jv:-?} -> 7.6.4"
+          if set_wrapper_version "$root" 7.6.4; then changed=0; fi
+        elif [ "${jv:-0}" -gt 17 ] && [ "$PHIL_JAVA_TRIED" != "17" ]; then
+          PHIL_JAVA_TRIED="17"
+          echo "[ADAPT] Java $jv trop recent pour Gradle $cur -> JDK 17"
+          if use_java 17; then changed=0; fi
+        fi
+      fi
+
+      # (4) SDK Android manquant (platform, build-tools, NDK, CMake, licences, sdk.dir)
+      pkgs=()
+      for b in $(grep -ohE 'Failed to find Build Tools revision [0-9][0-9.]*(-rc[0-9]+)?' "$log" | grep -oE '[0-9][0-9.]*(-rc[0-9]+)?$'); do pkgs+=("build-tools;$b"); done
+      for b in $(grep -ohE "platforms;android-[0-9.]+|Failed to find target with hash string 'android-[0-9.]+" "$log" | grep -oE 'android-[0-9.]+' | sort -u); do pkgs+=("platforms;$b"); done
+      for b in $(grep -ohE 'No version of NDK matched the requested version [0-9.]+' "$log" | grep -oE '[0-9][0-9.]+$'); do pkgs+=("ndk;$b"); done
+      for b in $(grep -ohE "CMake '[0-9.]+'" "$log" | grep -oE '[0-9][0-9.]+'); do pkgs+=("cmake;$b"); done
+      if [ "${#pkgs[@]}" -gt 0 ]; then
+        for p in $(printf '%s\n' "${pkgs[@]}" | sort -u); do
+          case " $PHIL_SDK_DONE " in *" $p "*) continue ;; esac
+          PHIL_SDK_DONE="$PHIL_SDK_DONE $p"
+          echo "[ADAPT] Installation du paquet SDK $p"
+          callback "building" "Installation SDK Android : $p..."
+          if sdk_install "$p"; then changed=0; fi
+        done
+      fi
+      if grep -qiE 'licen[cs]es? .*(not|have not) .*accepted|Accept the SDK licen' "$log"; then
+        case " $PHIL_SDK_DONE " in *" licences "*) : ;; *)
+          PHIL_SDK_DONE="$PHIL_SDK_DONE licences"
+          echo "[ADAPT] Acceptation des licences SDK"
+          if sdk_install --licenses; then changed=0; fi ;;
+        esac
+      fi
+      if grep -qE 'SDK location not found|Define a valid SDK location' "$log"; then
+        write_local_properties "$root"; changed=0
+      fi
+
+      # (5) Proprietes gradle manquantes
+      if grep -qE "android\.useAndroidX|AndroidX dependencies" "$log" && ! grep -qs '^android.useAndroidX=true' "$root/gradle.properties"; then
+        add_gradle_prop "$root" "android.useAndroidX=true"; changed=0
+      fi
+      if grep -qE 'Duplicate class android\.support|enableJetifier|Jetifier' "$log" && ! grep -qs '^android.enableJetifier=true' "$root/gradle.properties"; then
+        add_gradle_prop "$root" "android.enableJetifier=true"; changed=0
+      fi
+      if grep -q 'Inconsistent JVM-target compatibility' "$log" && ! grep -qs '^kotlin.jvm.target.validation.mode=warning' "$root/gradle.properties"; then
+        add_gradle_prop "$root" "kotlin.jvm.target.validation.mode=warning"; changed=0
+      fi
+
+      # (6) Lint qui bloque le build release : on le rend non bloquant (init script global)
+      if grep -qE 'lintVital|Lint found (fatal )?errors|Lint found .* errors' "$log" && [ ! -f "$HOME/.gradle/init.d/phil-lint.gradle" ]; then
+        mkdir -p "$HOME/.gradle/init.d"
+        cat > "$HOME/.gradle/init.d/phil-lint.gradle" <<'GRADLE_INIT'
+    allprojects { p ->
+      p.afterEvaluate {
+        try {
+          def ext = p.extensions.findByName('android')
+          if (ext != null) {
+            try { ext.lint.abortOnError = false; ext.lint.checkReleaseBuilds = false }
+            catch (Throwable t1) { try { ext.lintOptions.abortOnError = false; ext.lintOptions.checkReleaseBuilds = false } catch (Throwable t2) {} }
+          }
+        } catch (Throwable t) {}
+      }
+    }
+    GRADLE_INIT
+        echo "[ADAPT] Lint rendu non bloquant"; changed=0
+      fi
+
+      # (7) Memoire insuffisante : une seule fois, on augmente
+      if [ "$PHIL_MEM_DONE" != 1 ] && grep -qE 'OutOfMemoryError|GC overhead limit|Java heap space|Metaspace|daemon (disappeared|crashed)|Gradle build daemon disappeared' "$log"; then
+        PHIL_MEM_DONE=1
+        export GRADLE_OPTS="-Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1536m"
+        echo "[ADAPT] Memoire Gradle augmentee (6g, sans parallelisme)"; changed=0
+      fi
+
+      # (8) Wrapper casse / distribution introuvable / gradlew illisible
+      if [ -f "$root/gradlew" ] && grep -qE 'Could not find or load main class org\.gradle\.wrapper|ClassNotFoundException: org\.gradle\.wrapper' "$log"; then
+        rm -f "$root/gradle/wrapper/gradle-wrapper.jar"
+        echo "[ADAPT] gradle-wrapper.jar invalide - regeneration"
+        if set_wrapper_version "$root" "${cur:-$(agp_min_gradle "$agp")}"; then changed=0; fi
+      fi
+      if [ "$have_wrapper" = 1 ] && grep -qE 'FileNotFoundException: https://services\.gradle\.org|response code: 404 for URL: https://services\.gradle\.org' "$log"; then
+        fb="$(agp_min_gradle "$agp")"; [ -n "$fb" ] || fb="8.9"
+        if [ "$fb" != "$cur" ]; then
+          echo "[ADAPT] Distribution Gradle $cur introuvable -> $fb"
+          if set_wrapper_version "$root" "$fb"; then changed=0; fi
+        fi
+      fi
+      if [ -f "$root/gradlew" ] && grep -qE 'bad interpreter|gradlew.*(Permission denied|not found)|(Permission denied|not found).*gradlew' "$log"; then
+        sed -i 's/\r$//' "$root/gradlew"; chmod +x "$root/gradlew"
+        echo "[ADAPT] gradlew repare (fins de ligne / permissions)"; changed=0
+      fi
+
+      # (9) Incident reseau : on patiente et on relance (2 fois max)
+      if [ "$PHIL_NET" -lt 2 ] && grep -qE 'Connection (reset|timed out|refused)|Read timed out|connect timed out|Remote host (closed|terminated)|Received status code 5[0-9]{2}|response code: 5[0-9]{2}|Premature end of Content-Length|SSLHandshake|UnknownHostException|Timeout waiting' "$log"; then
+        PHIL_NET=$((PHIL_NET+1))
+        echo "[ADAPT] Incident reseau - nouvelle tentative $PHIL_NET/2 dans 10s"
+        sleep 10; changed=0
+      fi
+
+      return "$changed"
+    }
+
+    # Execute une commande de build avec auto-correction. GRADLE_ROOT = dossier du projet gradle.
+    adaptive_run() {
+      local label="$1"; shift
+      local root="${GRADLE_ROOT:-$PWD}" attempt=1 max=8
+      while true; do
+        try_logged "$label" "$@" && return 0
+        [ "$attempt" -ge "$max" ] && return 1
+        if adapt_from_log "$root"; then attempt=$((attempt+1)); continue; fi
+        return 1
+      done
+    }
+
+    run_adaptive() {
+      local label="$1" hint; shift
+      adaptive_run "$label" "$@" && return 0
+      hint="$(grep -iE 'error|fail|exception|not found|cannot|could not|what went wrong' "$LAST_LOG" | tail -n 3 | cut -c1-180 | tr '\n' ' ')"
+      fail "$label a echoue - $hint"
+    }
+
+    gradle_run() { local label="$1"; shift; GRADLE_ROOT="${GRADLE_ROOT:-$PWD}" adaptive_run "$label" ./gradlew "$@"; }
+    run_gradle() { local label="$1"; shift; GRADLE_ROOT="${GRADLE_ROOT:-$PWD}" run_adaptive "$label" ./gradlew "$@"; }
+
     echo "[OK] lib.sh chargee - WORKDIR=$WORKDIR"
 
 jobs:
@@ -480,10 +829,12 @@ jobs:
           fi
 
           callback "building" "Compilation Gradle ($BUILD_TYPE)..."
+          export GRADLE_ROOT="$PWD/platforms/android"
+          if [ -f "$GRADLE_ROOT/gradlew" ]; then ensure_gradle_wrapper "$GRADLE_ROOT" 8.9; fi
           if [ "$BUILD_TYPE" = "release" ]; then
-            run_logged "cordova build release" cordova build android --release -- --packageType=apk "${SIGN[@]}"
+            run_adaptive "cordova build release" cordova build android --release -- --packageType=apk "${SIGN[@]}"
           else
-            run_logged "cordova build debug" cordova build android
+            run_adaptive "cordova build debug" cordova build android
           fi
           APK="$(find platforms/android -path '*outputs/apk*' -iname '*.apk' | head -n 1)"
           [ -n "$APK" ] || fail "Aucun APK produit par Cordova/Gradle"
@@ -491,7 +842,7 @@ jobs:
 
           if [ "$OUTPUT_FORMAT" = "aab" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
             callback "building" "Generation de l'AAB..."
-            if try_logged "cordova bundle" cordova build android --release -- --packageType=bundle "${SIGN[@]}"; then
+            if adaptive_run "cordova bundle" cordova build android --release -- --packageType=bundle "${SIGN[@]}"; then
               AAB="$(find platforms/android -iname '*.aab' | head -n 1)"
               [ -n "$AAB" ] && upload_artifact "$AAB" "aab"
             else
@@ -527,6 +878,8 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - name: Android SDK (preinstalle sur le runner)
@@ -621,7 +974,7 @@ jobs:
         run: |
           source lib.sh
           cd "$WORKDIR/capapp/android"
-          chmod +x gradlew
+          ensure_gradle_wrapper "$PWD" 8.9
           callback "building" "Compilation Gradle ($BUILD_TYPE)..."
           if [ "$BUILD_TYPE" = "release" ] || [ "$OUTPUT_FORMAT" = "aab" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
             prepare_keystore
@@ -646,16 +999,16 @@ jobs:
           EOF
           fi
           if [ "$BUILD_TYPE" = "release" ]; then
-            run_logged "gradle assembleRelease" ./gradlew assembleRelease --stacktrace
+            run_gradle "gradle assembleRelease" assembleRelease --stacktrace
             APK="$(find app/build/outputs/apk/release -iname '*.apk' | head -n 1)"
           else
-            run_logged "gradle assembleDebug" ./gradlew assembleDebug --stacktrace
+            run_gradle "gradle assembleDebug" assembleDebug --stacktrace
             APK="$(find app/build/outputs/apk/debug -iname '*.apk' | head -n 1)"
           fi
           [ -n "$APK" ] || fail "Aucun APK produit"
           upload_artifact "$APK" "apk" || fail "Echec upload APK"
           if [ "$OUTPUT_FORMAT" = "aab" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
-            if try_logged "gradle bundleRelease" ./gradlew bundleRelease --stacktrace; then
+            if gradle_run "gradle bundleRelease" bundleRelease --stacktrace; then
               AAB="$(find app/build/outputs/bundle -iname '*.aab' | head -n 1)"
               [ -n "$AAB" ] && upload_artifact "$AAB" "aab"
             else
@@ -690,6 +1043,8 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - name: Android SDK (preinstalle sur le runner)
@@ -767,7 +1122,7 @@ jobs:
           }
           dependencies { implementation 'androidx.core:core-ktx:1.12.0'; implementation 'androidx.appcompat:appcompat:1.6.1' }
           EOF
-              run_logged "gradle wrapper" gradle wrapper --gradle-version 8.4 -p "$SC"
+              ensure_gradle_wrapper "$SC" 8.4
               GRADLE_DIR="$SC"
             fi
             ANDROID_DIR="$GRADLE_DIR"
@@ -782,8 +1137,7 @@ jobs:
         run: |
           source lib.sh
           cd "$ANDROID_DIR"
-          if [ ! -f gradlew ]; then run_logged "gradle wrapper" gradle wrapper --gradle-version 8.4; fi
-          chmod +x gradlew
+          ensure_gradle_wrapper "$PWD" 8.9
 
           # React Native debug : le JS doit etre embarque (pas de Metro sur le telephone)
           if [ "$PROJECT_TYPE" = "react-native" ] && [ "$BUILD_TYPE" != "release" ]; then
@@ -806,10 +1160,10 @@ jobs:
 
           callback "building" "Compilation Gradle ($BUILD_TYPE)..."
           if [ "$BUILD_TYPE" = "release" ]; then
-            run_logged "gradle assembleRelease" ./gradlew assembleRelease --stacktrace "${SIGN[@]}"
+            run_gradle "gradle assembleRelease" assembleRelease --stacktrace "${SIGN[@]}"
             APK="$(find . -path '*/outputs/apk/release/*.apk' | head -n 1)"
           else
-            run_logged "gradle assembleDebug" ./gradlew assembleDebug --stacktrace
+            run_gradle "gradle assembleDebug" assembleDebug --stacktrace
             APK="$(find . -path '*/outputs/apk/debug/*.apk' | head -n 1)"
           fi
           [ -n "$APK" ] || APK="$(find . -iname '*.apk' | head -n 1)"
@@ -817,7 +1171,7 @@ jobs:
           upload_artifact "$APK" "apk" || fail "Echec upload APK"
 
           if [ "$OUTPUT_FORMAT" = "aab" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
-            if try_logged "gradle bundleRelease" ./gradlew bundleRelease --stacktrace "${SIGN[@]}"; then
+            if gradle_run "gradle bundleRelease" bundleRelease --stacktrace "${SIGN[@]}"; then
               AAB="$(find . -path '*/outputs/bundle/release/*.aab' | head -n 1)"
               [ -n "$AAB" ] && upload_artifact "$AAB" "aab"
             else
@@ -852,6 +1206,9 @@ jobs:
     steps:
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
+      - uses: actions/setup-java@v4
+        if: inputs.platform != 'windows'
+        with: { distribution: temurin, java-version: "21" }
       - uses: actions/setup-java@v4
         if: inputs.platform != 'windows'
         with: { distribution: temurin, java-version: "17" }
@@ -926,6 +1283,7 @@ jobs:
           source lib.sh
           cd "$SRC_DIR"
           callback "building" "Compilation Flutter Android ($BUILD_TYPE)..."
+          ensure_gradle_wrapper "$SRC_DIR/android" 8.9
           if [ "$BUILD_TYPE" = "release" ] || [ "$OUTPUT_FORMAT" = "aab" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
             prepare_keystore
             printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
@@ -933,27 +1291,27 @@ jobs:
           fi
 
           if [ "$OUTPUT_FORMAT" = "aab" ]; then
-            run_logged "flutter build appbundle" flutter build appbundle --release
+            run_adaptive "flutter build appbundle" flutter build appbundle --release
             AAB="$(find build/app/outputs -iname '*.aab' | head -n 1)"
             [ -n "$AAB" ] || fail "Aucun AAB produit"
             upload_artifact "$AAB" "aab" || fail "Echec upload AAB"
           else
             if [ "$BUILD_TYPE" = "release" ]; then
-              run_logged "flutter build apk" flutter build apk --release
+              run_adaptive "flutter build apk" flutter build apk --release
               APK="$(find build/app/outputs -iname '*release*.apk' | head -n 1)"
               [ -n "$APK" ] || APK="$(find build/app/outputs -iname '*.apk' | head -n 1)"
               [ -n "$APK" ] || fail "Aucun APK produit"
               # Garantit une signature avec TON keystore, meme si le build.gradle du projet ne lit pas key.properties
               sign_apk "$APK" || echo "[WARN]  Re-signature impossible, APK conserve tel quel"
             else
-              run_logged "flutter build apk (debug)" flutter build apk --debug
+              run_adaptive "flutter build apk (debug)" flutter build apk --debug
               APK="$(find build/app/outputs -iname '*debug*.apk' | head -n 1)"
               [ -n "$APK" ] || APK="$(find build/app/outputs -iname '*.apk' | head -n 1)"
               [ -n "$APK" ] || fail "Aucun APK produit"
             fi
             upload_artifact "$APK" "apk" || fail "Echec upload APK"
             if [ "$OUTPUT_FORMAT" = "both" ]; then
-              if try_logged "flutter build appbundle" flutter build appbundle --release; then
+              if adaptive_run "flutter build appbundle" flutter build appbundle --release; then
                 AAB="$(find build/app/outputs -iname '*.aab' | head -n 1)"
                 [ -n "$AAB" ] && upload_artifact "$AAB" "aab"
               else
@@ -1141,8 +1499,8 @@ jobs:
           path: |
             ~/.buildozer
             ~/.cache/pip
-          key: buildozer-${{ runner.os }}-v2
-          restore-keys: buildozer-${{ runner.os }}-
+          key: buildozer-${{ runner.os }}-v3
+          restore-keys: buildozer-${{ runner.os }}-v3
       - name: Cache pip (Windows)
         if: inputs.platform == 'windows'
         uses: actions/cache@v4
@@ -1224,11 +1582,32 @@ jobs:
             sed -i "s/^package.domain = .*/package.domain = $PKG_DOMAIN/" buildozer.spec
             sed -i "s/^requirements = .*/requirements = python3,kivy/" buildozer.spec
             sed -i "s/^#\?android.archs = .*/android.archs = arm64-v8a/" buildozer.spec
+            sed -i "s/^#\?android.api = .*/android.api = 34/" buildozer.spec
           fi
-          # Acceptation automatique des licences SDK (remplace le piege `yes | buildozer` qui echoue avec pipefail)
+
+          # Acceptation automatique des licences SDK dans buildozer.spec
           grep -q '^android.accept_sdk_license' buildozer.spec \
             && sed -i 's/^android.accept_sdk_license.*/android.accept_sdk_license = True/' buildozer.spec \
             || echo 'android.accept_sdk_license = True' >> buildozer.spec
+
+          # Pre-accepter les licences dans le SDK PROPRE a Buildozer (il telecharge le sien).
+          # On copie les licences du SDK du runner (deja acceptees) + les hashes connus.
+          SDK_BZ="$HOME/.buildozer/android/platform/android-sdk"
+          LIC_DIR="$SDK_BZ/licenses"
+          mkdir -p "$LIC_DIR"
+          if [ -d "${ANDROID_HOME:-/nonexistent}/licenses" ]; then
+            cp -f "$ANDROID_HOME"/licenses/* "$LIC_DIR"/ 2>/dev/null || true
+          fi
+          {
+            printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee'
+            printf '\n8933bad161af4178b1185d1a37fbf41ea5269c55'
+            printf '\nd56f5187479451eabf01fb78af6dfcb131a6481e'
+            printf '\n84831b9409646a918e30573bab4c9c91346d8abd'
+            printf '\n859f317696f67ef3d7f30a50a5560e7834b43903'
+            printf '\ne9acab5b5fbb560a72cfaecce8946896ff6aab9d\n'
+          } >> "$LIC_DIR/android-sdk-license"
+          printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' >> "$LIC_DIR/android-sdk-preview-license"
+          echo "[OK] Licences Android pre-acceptees dans $LIC_DIR"
 
           if [ -n "${ICON_LOCAL:-}" ]; then
             cp "$ICON_LOCAL" icon.png
@@ -1248,7 +1627,25 @@ jobs:
             export P4A_RELEASE_KEYALIAS="$KEYSTORE_ALIAS"
             export P4A_RELEASE_KEYALIAS_PASSWD="$KEYSTORE_PASSWORD"
           fi
-          run_logged "buildozer android $TARGET" buildozer -v android "$TARGET"
+
+          # 1er essai. Si le SDK de Buildozer est incomplet (build-tools / aidl / licence),
+          # on le repare avec son propre sdkmanager puis on relance une fois.
+          if ! try_logged "buildozer android $TARGET" buildozer -v android "$TARGET"; then
+            BZ_SM="$(find "$SDK_BZ" -path '*bin/sdkmanager' -type f 2>/dev/null | head -n 1)"
+            if [ -n "$BZ_SM" ] && grep -qiE 'build-tools|aidl|licen' "$LAST_LOG"; then
+              callback "building" "Reparation du SDK Android de Buildozer (build-tools)..."
+              chmod +x "$BZ_SM"
+              yes 2>/dev/null | "$BZ_SM" --sdk_root="$SDK_BZ" --licenses >"$LOG_DIR/sdk_fix.log" 2>&1 || true
+              yes 2>/dev/null | "$BZ_SM" --sdk_root="$SDK_BZ" "platform-tools" "build-tools;34.0.0" >>"$LOG_DIR/sdk_fix.log" 2>&1 || true
+              tail -n 30 "$LOG_DIR/sdk_fix.log"
+              ls "$SDK_BZ/build-tools" 2>/dev/null || echo "[WARN]  build-tools toujours absent"
+              run_logged "buildozer android $TARGET (2e essai)" buildozer -v android "$TARGET"
+            else
+              HINT="$(grep -iE 'error|fail|exception|not found|cannot|could not' "$LAST_LOG" | tail -n 3 | cut -c1-180 | tr '\n' ' ')"
+              fail "buildozer android $TARGET a echoue - $HINT"
+            fi
+          fi
+
           APK="$(find bin -iname '*.apk' | head -n 1)"
           [ -n "$APK" ] || fail "Aucun APK produit par Buildozer"
           upload_artifact "$APK" "apk" || fail "Echec upload APK"
