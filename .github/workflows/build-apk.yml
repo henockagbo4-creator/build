@@ -355,7 +355,7 @@ env:
     #   apres : adaptive_run lit le log d'erreur, corrige la cause et relance
     #           (jusqu a 8 essais). Fonctionne pour ./gradlew, flutter, cordova...
     # ============================================================
-    PHIL_TRIED=""; PHIL_NET=0; PHIL_MEM_DONE=0; PHIL_SDK_DONE=""; PHIL_JAVA_TRIED=""
+    PHIL_TRIED=""; PHIL_NET=0; PHIL_MEM_DONE=0; PHIL_SDK_DONE=""; PHIL_JAVA_TRIED=""; PHIL_KS_DONE=""
 
     ver_ge() { local a="${1:-0}" b="${2:-0}"; [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" = "$b" ]; }
     major_of() { printf '%s' "${1:-0}" | cut -d. -f1; }
@@ -497,6 +497,31 @@ env:
       rc=${PIPESTATUS[1]}
       tail -n 5 "$LOG_DIR/sdk_install.log"
       return "$rc"
+    }
+
+    # ---- Keystore reference par le projet mais absent du zip -------
+    # Cree le fichier manquant avec les identifiants lus dans le build.gradle du projet
+    # (storePassword / keyAlias / keyPassword du signingConfig concerne) ; a defaut
+    # les identifiants debug Android standard (android / androiddebugkey / android).
+    make_missing_keystore() {
+      local root="$1" path="$2" cfg="$3" f win sp="" al="" kp="" extra=()
+      while IFS= read -r f; do
+        win="$(grep -hA14 -E "(^|[^A-Za-z0-9_])${cfg}[\"']?[[:space:]]*(\{|\(|\)|=)" "$f" 2>/dev/null)"
+        [ -n "$win" ] || continue
+        [ -z "$sp" ] && sp="$(printf '%s\n' "$win" | grep -oE "storePassword[^\"']*[\"'][^\"']+[\"']" | head -n 1 | sed -E "s/.*[\"']([^\"']+)[\"']\$/\1/")"
+        [ -z "$al" ] && al="$(printf '%s\n' "$win" | grep -oE "keyAlias[^\"']*[\"'][^\"']+[\"']" | head -n 1 | sed -E "s/.*[\"']([^\"']+)[\"']\$/\1/")"
+        [ -z "$kp" ] && kp="$(printf '%s\n' "$win" | grep -oE "keyPassword[^\"']*[\"'][^\"']+[\"']" | head -n 1 | sed -E "s/.*[\"']([^\"']+)[\"']\$/\1/")"
+      done < <(find "$root" -maxdepth 3 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -not -path '*/node_modules/*' -not -path '*/build/*' 2>/dev/null | sort)
+      [ -n "$sp" ] || sp="android"
+      [ -n "$al" ] || al="androiddebugkey"
+      [ -n "$kp" ] || kp="$sp"
+      [ "${#sp}" -ge 6 ] || { echo "[WARN] mot de passe de keystore < 6 caracteres : keytool le refusera"; }
+      [ "$kp" = "$sp" ] || extra=(-storetype JKS)   # PKCS12 n'accepte pas deux mots de passe differents
+      echo "[ADAPT] Keystore manquant ($cfg) : creation de $path (alias=$al)"
+      mkdir -p "$(dirname "$path")"
+      keytool -genkeypair -keystore "$path" -alias "$al" -keyalg RSA -keysize 2048 -validity 10000 \
+        -storepass "$sp" -keypass "$kp" -dname "CN=Android Debug,O=Android,C=US" "${extra[@]}" >"$LOG_DIR/keytool_missing.log" 2>&1 \
+        || { tail -n 10 "$LOG_DIR/keytool_missing.log"; return 1; }
     }
 
     # ---- Avant compilation ---------------------------------------
@@ -670,6 +695,19 @@ env:
         sleep 10; changed=0
       fi
 
+      # (10) Keystore de signature reference par le projet mais absent du zip (ex: debug.keystore)
+      if grep -qE "Keystore file '[^']+' not found for signing config" "$log"; then
+        local ks_line ks_path ks_cfg
+        ks_line="$(grep -ohE "Keystore file '[^']+' not found for signing config '[^']+'" "$log" | head -n 1)"
+        ks_path="$(printf '%s' "$ks_line" | sed -E "s/^Keystore file '([^']+)'.*/\1/")"
+        ks_cfg="$(printf '%s' "$ks_line" | sed -E "s/.*signing config '([^']+)'.*/\1/")"
+        case " $PHIL_KS_DONE " in
+          *" $ks_path "*) : ;;
+          *) PHIL_KS_DONE="$PHIL_KS_DONE $ks_path"
+             if make_missing_keystore "$root" "$ks_path" "$ks_cfg"; then changed=0; fi ;;
+        esac
+      fi
+
       return "$changed"
     }
 
@@ -694,6 +732,7 @@ env:
 
     gradle_run() { local label="$1"; shift; GRADLE_ROOT="${GRADLE_ROOT:-$PWD}" adaptive_run "$label" ./gradlew "$@"; }
     run_gradle() { local label="$1"; shift; GRADLE_ROOT="${GRADLE_ROOT:-$PWD}" run_adaptive "$label" ./gradlew "$@"; }
+
 
     echo "[OK] lib.sh chargee - WORKDIR=$WORKDIR"
 
