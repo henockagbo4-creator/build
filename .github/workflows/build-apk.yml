@@ -154,11 +154,20 @@ env:
       return $rc
     }
 
+    # Extrait la vraie cause d'un echec (erreurs Dart, pub, Kotlin, assets...) depuis un log
+    error_hint() {
+      local log="$1" h
+      h="$(grep -E "(^|[^A-Za-z])Error:|error •|^e: |Couldn.t resolve the package|Could not resolve the package|Target of URI|Target file .* not found|version solving failed|requires SDK version|unable to find (directory|asset) entry|No file or variants found|Undefined name|isn.t defined|Method not found|Not found: 'package" "$log" 2>/dev/null \
+           | grep -vE 'Execution failed|BUILD FAILED|Run with --stacktrace' | head -n 4 | cut -c1-220 | tr '\n' ' ')"
+      [ -n "$h" ] || h="$(grep -iE 'error|fail|exception|not found|cannot|could not|what went wrong' "$log" 2>/dev/null | tail -n 3 | cut -c1-180 | tr '\n' ' ')"
+      printf '%s' "$h"
+    }
+
     run_logged() {
       local label="$1"; shift
       try_logged "$label" "$@" && return 0
       local hint
-      hint="$(grep -iE 'error|fail|exception|not found|cannot|could not|what went wrong' "$LAST_LOG" | tail -n 3 | cut -c1-180 | tr '\n' ' ')"
+      hint="$(error_hint "$LAST_LOG")"
       fail "$label a echoue - $hint"
     }
 
@@ -217,6 +226,53 @@ env:
         done
       done
       return 1
+    }
+
+    # ---- Point d'entree web --------------------------------------
+    # Garantit un index.html a la racine de $1. Cherche, dans l'ordre :
+    #  1) un index.htm/index.html (autre casse, autre extension ou sous-dossier)
+    #  2) un nom d'accueil courant (home, main, app, accueil, start, default, welcome, page)
+    #  3) le premier fichier HTML trouve (le moins profond)
+    # Si le fichier est dans un sous-dossier, tout ce dossier est ramene a la racine
+    # pour que les liens relatifs (css, js, images) continuent de marcher.
+    ensure_web_index() {
+      local dir="$1" f="" list n
+      [ -f "$dir/index.html" ] && return 0
+      list="$(find "$dir" -type f \( -iname '*.html' -o -iname '*.htm' \) -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null \
+              | awk '{print gsub("/","/") " " $0}' | sort -n | cut -d' ' -f2-)"
+      [ -n "$list" ] || return 1
+      f="$(printf '%s\n' "$list" | grep -iE '/index\.html?$' | head -n 1)"
+      if [ -z "$f" ]; then
+        for n in home main app accueil start default welcome page; do
+          f="$(printf '%s\n' "$list" | grep -iE "/${n}\.html?$" | head -n 1)"
+          [ -n "$f" ] && break
+        done
+      fi
+      [ -n "$f" ] || f="$(printf '%s\n' "$list" | head -n 1)"
+      echo "[WEB] Point d'entree utilise : ${f#$dir/}"
+      if [ "$(dirname "$f")" != "$dir" ]; then cp -rn "$(dirname "$f")"/. "$dir"/ 2>/dev/null; fi
+      cp "$f" "$dir/index.html"
+      [ -f "$dir/index.html" ]
+    }
+
+    # Message d'erreur explicite quand le projet ne contient aucun HTML
+    web_index_error() {
+      local dir="$1" files hint
+      files="$(ls -A "$dir" 2>/dev/null | grep -v '^node_modules$' | head -n 8 | tr '\n' ',' | sed 's/,$//')"
+      if find "$dir" -maxdepth 3 \( -name 'AndroidManifest.xml' -o -name 'build.gradle' -o -name 'build.gradle.kts' -o -name 'settings.gradle*' \) -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+        hint="Ce projet ressemble a une application Android native : choisis le type Kotlin/Java au lieu de Web."
+      elif [ -f "$dir/pubspec.yaml" ]; then
+        if grep -qiE '^[[:space:]]*flutter:|sdk:[[:space:]]*flutter' "$dir/pubspec.yaml"; then
+          hint="Ce projet est un projet Flutter (Dart) : choisis le type Flutter au lieu de Web."
+        else
+          hint="Ce projet est un projet Dart pur (sans Flutter) : il ne peut pas produire d'application Android. Utilise un projet Flutter."
+        fi
+      elif [ -f "$dir/package.json" ]; then
+        hint="Projet JavaScript : le build n'a produit aucun fichier HTML (verifie le script npm run build et son dossier de sortie)."
+      else
+        hint="Ajoute un fichier index.html a la racine du zip."
+      fi
+      echo "Aucun fichier HTML trouve dans ton projet (contenu: ${files:-vide}). $hint"
     }
 
     # ---- Telechargement + extraction du zip --------------------------
@@ -355,7 +411,7 @@ env:
     #   apres : adaptive_run lit le log d'erreur, corrige la cause et relance
     #           (jusqu a 8 essais). Fonctionne pour ./gradlew, flutter, cordova...
     # ============================================================
-    PHIL_TRIED=""; PHIL_NET=0; PHIL_MEM_DONE=0; PHIL_SDK_DONE=""; PHIL_JAVA_TRIED=""; PHIL_KS_DONE=""
+    PHIL_TRIED=""; PHIL_NET=0; PHIL_MEM_DONE=0; PHIL_SDK_DONE=""; PHIL_JAVA_TRIED=""; PHIL_KS_DONE=""; PHIL_PUB_SDK=0; PHIL_FLUTTER_UP=0; PHIL_FLUTTER_DEP=0; PHIL_PUBGET=0; PHIL_DOT=0; PHIL_PKG_DONE=""
 
     ver_ge() { local a="${1:-0}" b="${2:-0}"; [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" = "$b" ]; }
     major_of() { printf '%s' "${1:-0}" | cut -d. -f1; }
@@ -708,6 +764,86 @@ env:
         esac
       fi
 
+
+      # (11) Flutter / Dart
+      local proj="$root" a d
+      [ -f "$proj/pubspec.yaml" ] || proj="$root/.."
+      if [ -f "$proj/pubspec.yaml" ]; then
+        # a) bornes de SDK Dart trop strictes (ex: <3.0.0) : on elargit la borne haute
+        if [ "$PHIL_PUB_SDK" != 1 ] && grep -qE 'SDK version [^,]*<[0-9]' "$log"; then
+          PHIL_PUB_SDK=1
+          sed -i -E "s/(sdk:[[:space:]]*['\"]?>=[0-9.]+[[:space:]]*<)[0-9.]+/\14.0.0/" "$proj/pubspec.yaml"
+          echo "[ADAPT] pubspec : borne haute du SDK Dart elargie (<4.0.0)"; changed=0
+        # b) SDK Dart du runner trop ancien pour le projet : une mise a jour de Flutter
+        elif [ "$PHIL_FLUTTER_UP" != 1 ] && grep -q 'The current Dart SDK version is' "$log" && grep -qE 'requires SDK version' "$log"; then
+          PHIL_FLUTTER_UP=1
+          echo "[ADAPT] SDK Dart trop ancien - flutter upgrade"
+          callback "building" "SDK Flutter trop ancien pour le projet, mise a jour..."
+          if ( cd "$proj" && flutter upgrade --force >"$LOG_DIR/flutter_upgrade.log" 2>&1 ); then changed=0; else tail -n 5 "$LOG_DIR/flutter_upgrade.log"; fi
+        fi
+        # c) projet Dart sans dependance flutter (pubspec de Dart pur) : on l'ajoute
+        if [ "$PHIL_FLUTTER_DEP" != 1 ] && grep -qE "package:flutter/" "$log" && ! grep -qE 'sdk:[[:space:]]*flutter' "$proj/pubspec.yaml"; then
+          PHIL_FLUTTER_DEP=1
+          echo "[ADAPT] pubspec sans dependance flutter - ajout (flutter pub add flutter --sdk=flutter)"
+          if ( cd "$proj" && flutter pub add flutter --sdk=flutter >"$LOG_DIR/pub_add_flutter.log" 2>&1 ); then changed=0; else tail -n 5 "$LOG_DIR/pub_add_flutter.log"; fi
+        fi
+        # d) dossiers d'assets declares dans pubspec.yaml mais absents
+        for d in $(grep -ohE 'unable to find directory entry in pubspec.yaml: [^ ]+' "$log" | sed 's/.*: //'); do
+          mkdir -p "$d" && { echo "[ADAPT] dossier d'assets cree : $d"; changed=0; }
+        done
+        # e) fichiers d'assets declares mais absents : placeholder pour que le build passe
+        for a in $(grep -ohE 'No file or variants found for asset: [^ ]+' "$log" | sed 's/.*: //; s/\.$//'); do
+          [ -e "$proj/$a" ] && continue
+          mkdir -p "$(dirname "$proj/$a")"
+          case "$a" in
+            *.png) printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$proj/$a" ;;
+            *) : > "$proj/$a" ;;
+          esac
+          echo "[WARN] asset manquant remplace par un placeholder : $a"; changed=0
+        done
+        # g) imports de paquets inexistants (ex: material_ui au lieu de flutter/material.dart)
+        #    alias connus -> reecrits vers flutter ; sinon on tente "flutter pub add"
+        local pk lib_target own dv
+        own="$(grep -E '^name:' "$proj/pubspec.yaml" | head -n 1 | sed -E 's/^name:[[:space:]]*//; s/[[:space:]]+$//')"
+        for pk in $( { grep -ohE "resolve the package '[A-Za-z0-9_]+'" "$log" | sed "s/.*'\(.*\)'/\1/"; grep -ohE "Not found: 'package:[A-Za-z0-9_]+" "$log" | sed "s/.*package://"; } | sort -u ); do
+          case " $PHIL_PKG_DONE " in *" $pk "*) continue ;; esac
+          [ "$pk" = "flutter" ] && continue
+          [ "$pk" = "$own" ] && continue
+          PHIL_PKG_DONE="$PHIL_PKG_DONE $pk"
+          lib_target=""
+          case "$pk" in
+            material_ui|flutter_material|material|material_flutter|flutter_ui|flutter_widgets|material_design|flutter_material_ui) lib_target="material.dart" ;;
+            cupertino_ui|flutter_cupertino|cupertino|cupertino_flutter) lib_target="cupertino.dart" ;;
+          esac
+          if [ -n "$lib_target" ]; then
+            echo "[ADAPT] import inexistant package:$pk -> package:flutter/$lib_target"
+            callback "building" "Import 'package:$pk' inexistant : remplace par package:flutter/$lib_target"
+            find "$proj/lib" "$proj/test" -name '*.dart' -print0 2>/dev/null | xargs -0 -r sed -i -E "s#package:${pk}/[A-Za-z0-9_/]*\.dart#package:flutter/${lib_target}#g"
+            changed=0
+          elif ( cd "$proj" && flutter pub add "$pk" >"$LOG_DIR/pub_add_$pk.log" 2>&1 ); then
+            echo "[ADAPT] paquet manquant ajoute au pubspec : $pk"; changed=0
+          else
+            echo "[WARN] paquet '$pk' introuvable (ni alias connu, ni sur pub.dev)"
+          fi
+        done
+        # h) fonctionnalite de langage Dart recente (ex: dot-shorthands) non activee :
+        #    la borne basse du SDK dans pubspec.yaml est trop ancienne -> on la releve a la version du runner
+        if [ "$PHIL_DOT" != 1 ] && grep -qE "requires the experimental '[a-z-]+' language feature" "$log"; then
+          PHIL_DOT=1
+          dv="$(dart --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -n 1)"; [ -n "$dv" ] || dv="3.10"
+          sed -i -E "s/(^[[:space:]]+sdk:[[:space:]]*['\"]?)(\^|>=)[0-9.]+/\1\2${dv}.0/" "$proj/pubspec.yaml"
+          echo "[ADAPT] pubspec : borne basse du SDK Dart relevee a ${dv}.0 (langage recent)"
+          callback "building" "SDK Dart du projet trop ancien pour son code, mise a ${dv}.0..."
+          changed=0
+        fi
+        # f) paquet non resolu : un pub get complet
+        if [ "$PHIL_PUBGET" != 1 ] && grep -qE "Couldn.t resolve the package|Could not resolve the package|package_config\.json" "$log"; then
+          PHIL_PUBGET=1
+          echo "[ADAPT] paquet non resolu - flutter pub get"
+          if ( cd "$proj" && flutter pub get >"$LOG_DIR/pub_get_retry.log" 2>&1 ); then changed=0; fi
+        fi
+      fi
+
       return "$changed"
     }
 
@@ -726,7 +862,7 @@ env:
     run_adaptive() {
       local label="$1" hint; shift
       adaptive_run "$label" "$@" && return 0
-      hint="$(grep -iE 'error|fail|exception|not found|cannot|could not|what went wrong' "$LAST_LOG" | tail -n 3 | cut -c1-180 | tr '\n' ' ')"
+      hint="$(error_hint "$LAST_LOG")"
       fail "$label a echoue - $hint"
     }
 
@@ -781,7 +917,7 @@ jobs:
           source lib.sh
           WWW_DIR="$WORKDIR/www"; mkdir -p "$WWW_DIR"
           cd "$SRC_DIR"
-          if [ -f package.json ] && [ "$PROJECT_TYPE" != "web" ]; then
+          if [ -f package.json ] && { [ "$PROJECT_TYPE" != "web" ] || [ -z "$(find_any '*.html')" ]; }; then
             npm_install "npm install ($PROJECT_TYPE)..."
             callback "building" "Build $PROJECT_TYPE (npm run build)..."
             try_logged "npm run build" npm run build || echo "[WARN]  'npm run build' a echoue, fallback"
@@ -796,11 +932,7 @@ jobs:
             cp -r "$SRC_DIR"/. "$WWW_DIR"/
           fi
           rm -rf "$WWW_DIR/node_modules" "$WWW_DIR/.git"
-          if [ ! -f "$WWW_DIR/index.html" ]; then
-            f="$(find "$WWW_DIR" -iname 'index.htm*' | head -n 1)"
-            [ -n "$f" ] && cp "$f" "$WWW_DIR/index.html"
-          fi
-          [ -f "$WWW_DIR/index.html" ] || fail "Aucun index.html trouve apres build - impossible de continuer"
+          ensure_web_index "$WWW_DIR" || fail "$(web_index_error "$SRC_DIR")"
       - name: Creer le projet Cordova + plateforme Android
         run: |
           source lib.sh
@@ -991,7 +1123,7 @@ jobs:
             cp -r "$SRC_DIR"/. "$WEB_DIR"/
           fi
           rm -rf "$WEB_DIR/node_modules" "$WEB_DIR/.git"
-          [ -f "$WEB_DIR/index.html" ] || fail "Aucun index.html trouve dans le build - verifie ton projet"
+          ensure_web_index "$WEB_DIR" || fail "$(web_index_error "$SRC_DIR")"
       - name: Initialiser Capacitor + plateforme Android
         if: inputs.project_type != 'nativescript'
         run: |
@@ -1303,7 +1435,7 @@ jobs:
               [ -d android ] || run_logged "flutter create android" flutter create --platforms=android .
             fi
           fi
-          run_logged "flutter pub get" retry 2 flutter pub get
+          GRADLE_ROOT="$SRC_DIR" run_adaptive "flutter pub get" retry 2 flutter pub get
           apply_android_icon android/app/src/main/res
       - name: Compiler pour Windows
         if: inputs.platform == 'windows'
